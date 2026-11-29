@@ -13,6 +13,9 @@ use std::sync::{
 const WORKGROUP_SIZE: u32 = 256;
 /// Bounded 4 MiB dispatches keep work cancellable between submissions.
 const ELEMENTS: u32 = 1_048_576;
+/// Dispatches submitted back-to-back per burst so the queue never starves.
+/// A single Wait follows the whole burst instead of one per dispatch.
+const BURST_DISPATCHES: u32 = 4;
 
 /// ALU-heavy integer hash avalanche. Memory-light on purpose so the
 /// bottleneck is the compute units, not VRAM bandwidth.
@@ -48,21 +51,27 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Match the NVIDIA device being monitored; refuse unsupported adapters.
+    /// Prefer the NVIDIA device being monitored; otherwise fall back to the
+    /// first available adapter so a real load still runs without NVML
+    /// telemetry (the caller must warn that temperatures are unmeasured).
     pub async fn new(device_name: &str) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-        let adapter = instance
-            .enumerate_adapters(wgpu::Backends::all())
-            .into_iter()
-            .find(|adapter| {
-                let info = adapter.get_info();
-                info.vendor == 0x10de
-                    && info
-                        .name
-                        .to_lowercase()
-                        .contains(&device_name.to_lowercase().replace("nvidia ", ""))
-            })
-            .ok_or_else(|| "No compute adapter matching the monitored NVIDIA GPU".to_owned())?;
+        let mut adapters = instance.enumerate_adapters(wgpu::Backends::all());
+        let position = adapters.iter().position(|adapter| {
+            let info = adapter.get_info();
+            info.vendor == 0x10de
+                && info
+                    .name
+                    .to_lowercase()
+                    .contains(&device_name.to_lowercase().replace("nvidia ", ""))
+        });
+        let adapter = match position {
+            Some(index) => adapters.swap_remove(index),
+            None => adapters
+                .into_iter()
+                .next()
+                .ok_or_else(|| "No usable GPU compute adapter found".to_owned())?,
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default(), None)
             .await
@@ -264,6 +273,30 @@ impl GpuContext {
         drop(data);
         staging.unmap();
         Ok(errors)
+    }
+
+    /// Burst of back-to-back compute dispatches with a single wait, so an
+    /// uncapped run keeps the queue full instead of serializing dispatch
+    /// after dispatch. Pipelines and buffers are reused.
+    pub fn burn_burst(&self) {
+        let (pipeline, bind_group, _buffer) =
+            self.burn.as_ref().expect("compute resources initialized");
+        let workgroups = ELEMENTS / WORKGROUP_SIZE;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("certigpu-burn-enc"),
+            });
+        for _ in 0..BURST_DISPATCHES {
+            let mut pass =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        // One wait for the whole burst instead of one per dispatch.
+        let _ = self.device.poll(wgpu::Maintain::Wait);
     }
 
     /// One bounded compute dispatch. Pipeline and buffers are reused;

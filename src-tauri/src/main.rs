@@ -63,6 +63,15 @@ fn get_cpu_info() -> CpuInfo {
     }
 }
 
+/// Extra idle time in ms to approximate a duty cycle after `elapsed_ms` of
+/// load. Intensity 100% is the uncapped mode and waits zero.
+fn duty_cycle_wait_ms(intensity: u64, elapsed_ms: u64) -> u64 {
+    if intensity >= 100 {
+        return 0;
+    }
+    (elapsed_ms as f64 * (100 - intensity.min(100)) as f64 / intensity.max(1) as f64) as u64
+}
+
 fn begin(state: &TestState) -> Result<Arc<AtomicBool>, String> {
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("A hardware test is already running".into());
@@ -164,9 +173,7 @@ async fn start_cpu_test(
             duration_secs.unwrap_or(300).clamp(60, 3600),
             workload,
             intensity.unwrap_or(80).clamp(10, 100),
-            threads
-                .unwrap_or(4)
-                .clamp(1, cpu::logical_threads().min(32)),
+            threads.unwrap_or(4).clamp(1, cpu::logical_threads()),
             sample_ms.unwrap_or(1000).clamp(500, 2000),
         ),
     );
@@ -247,13 +254,18 @@ async fn run_gpu(
     limit: f64,
     sample_ms: u64,
 ) -> Result<Report, String> {
+    // Intensity 100% is the uncapped mode: no duty-cycle idling and no
+    // software temperature cutoff, so the load runs at the hardware's own
+    // limit. The GPU firmware protection and the Stop button are the
+    // safeguards; the UI warns before starting.
+    let uncapped = intensity >= 100;
     let mut gpu = Gpu::detect();
-    if !gpu.is_real() {
-        return Err("NVIDIA telemetry unavailable. Use the clearly labeled demo instead.".into());
-    }
-    if let Gpu::Real(nvml) = &gpu {
-        if nvml.device_count().map_err(|e| e.to_string())? != 1 {
-            return Err("GPU testing currently requires a single NVIDIA device to match telemetry and compute reliably.".into());
+    let telemetry_ok = gpu.is_real();
+    if telemetry_ok {
+        if let Gpu::Real(nvml) = &gpu {
+            if nvml.device_count().map_err(|e| e.to_string())? != 1 {
+                return Err("GPU testing currently requires a single NVIDIA device to match telemetry and compute reliably.".into());
+            }
         }
     }
     let ctx = stress::GpuContext::new(&gpu.info().name).await?;
@@ -265,25 +277,60 @@ async fn run_gpu(
     let mut vram_errors = None;
     let mut overheated = false;
     let mut compute_dispatches = 0u64;
+    // Max out the CPU alongside the GPU so one run loads both to 100%.
+    let cpu_threads = cpu::logical_threads();
+    let cpu_batches = Arc::new(AtomicU64::new(0));
+    let cpu_errors = Arc::new(AtomicU64::new(0));
+    let cpu_handles: Vec<_> = (0..cpu_threads)
+        .map(|_| {
+            let (stop, batches, errors) =
+                (stop.clone(), cpu_batches.clone(), cpu_errors.clone());
+            tokio::task::spawn_blocking(move || {
+                cpu::run_worker(stop, batches, errors, "mixed".into(), 100, deadline)
+            })
+        })
+        .collect();
+    let mode_note = if uncapped {
+        "sustained max load; no software temperature cutoff".to_owned()
+    } else {
+        format!("{intensity}% duty cycle; thermal cutoff {limit:.0}°C")
+    };
     let _ = app.emit(
         "test-log",
-        format!("GPU {workload}: {seconds}s at {intensity}% duty cycle; thermal cutoff {limit}°C."),
+        format!("GPU {workload}: {seconds}s, {mode_note}. CPU load on {cpu_threads} threads."),
     );
+    if !telemetry_ok {
+        let _ = app.emit(
+            "test-log",
+            "No NVIDIA telemetry available: running real compute load without temperature readings. Watch cooling and stop if the system gets too hot."
+                .to_owned(),
+        );
+    }
     let mut next_sample = start;
     while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
         if Instant::now() >= next_sample {
-            let sample =
-                gpu.sample((start.elapsed().as_secs_f64() / seconds as f64 * 100.0).min(100.0));
-            if sample.gpu_temp <= 0.0 {
-                return Err("GPU temperature sensor unavailable; test aborted.".into());
-            }
-            peak = peak.max(sample.gpu_temp);
-            temps.push(sample.gpu_temp);
-            clock_sum += sample.clock_mhz;
-            let _ = app.emit("telemetry", &sample);
-            if sample.gpu_temp >= limit {
-                overheated = true;
-                break;
+            if telemetry_ok {
+                let sample =
+                    gpu.sample((start.elapsed().as_secs_f64() / seconds as f64 * 100.0).min(100.0));
+                if sample.gpu_temp <= 0.0 {
+                    return Err("GPU temperature sensor unavailable; test aborted.".into());
+                }
+                peak = peak.max(sample.gpu_temp);
+                temps.push(sample.gpu_temp);
+                clock_sum += sample.clock_mhz;
+                let _ = app.emit("telemetry", &sample);
+                if !uncapped && sample.gpu_temp >= limit {
+                    overheated = true;
+                    break;
+                }
+            } else {
+                let _ = app.emit(
+                    "telemetry",
+                    serde_json::json!({
+                        "progress": (start.elapsed().as_secs_f64() / seconds as f64 * 100.0).min(100.0),
+                        "cpu_ops": cpu_batches.load(Ordering::Relaxed),
+                    }),
+                );
             }
             next_sample = Instant::now() + Duration::from_millis(sample_ms);
         }
@@ -300,12 +347,15 @@ async fn run_gpu(
             );
             let result = ctx
                 .vram_pattern_test(&stop, deadline, || {
+                    if !telemetry_ok {
+                        return Ok(());
+                    }
                     let sample = gpu.sample(0.0);
                     if sample.gpu_temp <= 0.0 {
                         return Err("GPU temperature sensor lost".into());
                     }
                     peak = peak.max(sample.gpu_temp);
-                    if sample.gpu_temp >= limit {
+                    if !uncapped && sample.gpu_temp >= limit {
                         overheated = true;
                         return Err("GPU temperature limit reached".into());
                     }
@@ -324,33 +374,52 @@ async fn run_gpu(
                 break;
             }
             let _ = app.emit("test-log", "VRAM pass complete: 0 errors.".to_owned());
+        } else if uncapped {
+            ctx.burn_burst();
+            compute_dispatches += 1;
         } else {
             ctx.burn_once();
             compute_dispatches += 1;
         }
-        // Approximate duty cycle; thermal and telemetry checks remain bounded.
-        let idle_until = Instant::now()
-            + dispatch_start
-                .elapsed()
-                .mul_f64((100 - intensity) as f64 / intensity as f64);
-        while Instant::now() < idle_until
-            && Instant::now() < deadline
-            && !stop.load(Ordering::SeqCst)
-        {
-            tokio::time::sleep(
-                idle_until
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(100)),
-            )
-            .await;
+        // Approximate duty cycle; skipped entirely in uncapped mode.
+        // Thermal and telemetry checks remain bounded.
+        if !uncapped {
+            let idle_until = dispatch_start
+                + Duration::from_millis(duty_cycle_wait_ms(
+                    intensity,
+                    dispatch_start.elapsed().as_millis() as u64,
+                ));
+            while Instant::now() < idle_until
+                && Instant::now() < deadline
+                && !stop.load(Ordering::SeqCst)
+            {
+                tokio::time::sleep(
+                    idle_until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                )
+                .await;
+            }
         }
         tokio::task::yield_now().await;
     }
     let stopped = stop.load(Ordering::SeqCst);
-    if temps.is_empty() {
+    stop.store(true, Ordering::SeqCst);
+    for handle in cpu_handles {
+        handle
+            .await
+            .map_err(|e| format!("CPU worker failed: {e}"))?;
+    }
+    let cpu_err_count = cpu_errors.load(Ordering::Relaxed);
+    let cpu_batch_count = cpu_batches.load(Ordering::Relaxed);
+    if telemetry_ok && temps.is_empty() {
         return Err("No telemetry collected".into());
     }
-    let avg = temps.iter().sum::<f64>() / temps.len() as f64;
+    let avg = if temps.is_empty() {
+        0.0
+    } else {
+        temps.iter().sum::<f64>() / temps.len() as f64
+    };
     let (mut score, mut verdict, mut summary) = health_assessment(
         vram_errors.unwrap_or(0),
         overheated,
@@ -359,38 +428,61 @@ async fn run_gpu(
         peak,
         false,
     );
-    if overheated {
-        summary = format!("GPU reached {peak:.0}°C. Configured limit: {limit:.0}°C. Test aborted.");
-    }
-    if !stopped
-        && !overheated
-        && vram_errors.unwrap_or(0) == 0
-        && (workload != "full" || vram_errors.is_none() || compute_dispatches == 0)
-    {
+    if !telemetry_ok {
         score = 0;
-        verdict = "COMPLETED — LIMITED SCOPE".into();
-        summary = format!("{workload} workload completed. A full compute and VRAM run is required for certification.");
+        verdict = "COMPLETED".into();
+        summary = format!("Full GPU + CPU load completed ({cpu_batch_count} verified CPU batches). GPU temperature was not measured (no NVIDIA driver); monitor cooling externally.");
+    } else {
+        if overheated {
+            summary =
+                format!("GPU reached {peak:.0}°C. Configured limit: {limit:.0}°C. Test aborted.");
+        }
+        if !stopped
+            && !overheated
+            && vram_errors.unwrap_or(0) == 0
+            && (workload != "full" || vram_errors.is_none() || compute_dispatches == 0)
+        {
+            score = 0;
+            verdict = "COMPLETED — LIMITED SCOPE".into();
+            summary = format!("{workload} workload completed. A full compute and VRAM run is required for certification.");
+        }
+        if gpu.info().is_fake {
+            score = 0;
+            verdict = "IDENTITY CHECK FAILED".into();
+            summary = gpu.info().fake_reason;
+        }
     }
-    if gpu.info().is_fake {
+    if cpu_err_count > 0 {
         score = 0;
-        verdict = "IDENTITY CHECK FAILED".into();
-        summary = gpu.info().fake_reason;
+        verdict = "FAILED — CPU ERRORS".into();
+        summary = format!("{cpu_err_count} CPU verification errors during the combined GPU + CPU run ({cpu_batch_count} batches). The GPU load stopped with it.");
     }
-    let _ = app.emit("test-log", format!("{verdict}. Peak {peak:.1}°C."));
+    let _ = app.emit(
+        "test-log",
+        if telemetry_ok {
+            format!("{verdict}. Peak {peak:.1}°C, {cpu_batch_count} CPU batches.")
+        } else {
+            format!("{verdict}. {cpu_batch_count} CPU batches, GPU temperature unmeasured.")
+        },
+    );
     Ok(Report {
         health_score: score,
         verdict,
         summary,
         verify_url: String::new(),
         cert_id: format!("CG-{:016X}", rand::random::<u64>()),
-        avg_temp: Some(avg),
-        max_hotspot: Some(peak),
+        avg_temp: if telemetry_ok { Some(avg) } else { None },
+        max_hotspot: if telemetry_ok { Some(peak) } else { None },
         vram_errors,
-        cpu_errors: None,
-        perf_vs_avg: format!(
-            "{:.0} MHz average graphics clock",
-            clock_sum / temps.len() as f64
-        ),
+        cpu_errors: Some(cpu_err_count),
+        perf_vs_avg: if telemetry_ok {
+            format!(
+                "{:.0} MHz average graphics clock",
+                clock_sum / temps.len() as f64
+            )
+        } else {
+            format!("{cpu_batch_count} verified CPU batches")
+        },
     })
 }
 fn health_assessment(
@@ -498,5 +590,19 @@ mod tests {
         let (score, verdict, _) = health_assessment(0, false, false, 60.0, 70.0, false);
         assert_eq!(score, 100);
         assert_eq!(verdict, "CERTIFIED");
+    }
+
+    #[test]
+    fn test_uncapped_intensity_has_no_duty_idle() {
+        assert_eq!(duty_cycle_wait_ms(100, 5), 0);
+        assert_eq!(duty_cycle_wait_ms(150, 5), 0);
+    }
+
+    #[test]
+    fn test_capped_intensity_scales_idle_with_load() {
+        // 50% duty: idle matches the load time; 10%: nine times the load.
+        assert_eq!(duty_cycle_wait_ms(50, 4), 4);
+        assert_eq!(duty_cycle_wait_ms(10, 2), 18);
+        assert_eq!(duty_cycle_wait_ms(80, 10), 2);
     }
 }

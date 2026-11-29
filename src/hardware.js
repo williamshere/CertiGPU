@@ -21,7 +21,9 @@ export function normalizeSettings(input = {}) {
     duration: bounded("duration", 60, 3600),
     temperatureLimit: bounded("temperatureLimit", 60, 92),
     intensity: bounded("intensity", 10, 100),
-    threads: bounded("threads", 1, 32),
+    // Upper bound is validation only; the native backend clamps to the
+    // machine's logical thread count. 100% intensity is the uncapped mode.
+    threads: bounded("threads", 1, 256),
     sampleMs: [500, 1000, 2000].includes(Number(input.sampleMs))
       ? Number(input.sampleMs)
       : 1000,

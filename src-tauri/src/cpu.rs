@@ -52,8 +52,10 @@ pub fn run_worker(
 ) {
     let integer_expected = integer_result(1234567);
     let float_expected = float_result(0.5);
-    let mut memory = vec![0u64; 131072]; // 1 MiB per worker, at most 32 MiB.
+    let mut memory = vec![0u64; 131072]; // 1 MiB per worker.
     let mut iteration = 0u64;
+    // Intensity 100% is the uncapped mode: no rest sleep between cycles.
+    let uncapped = intensity >= 100;
     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
         let cycle = Instant::now();
         let active = Duration::from_millis(intensity.clamp(10, 100));
@@ -88,8 +90,10 @@ pub fn run_worker(
             batches.fetch_add(1, Ordering::Relaxed);
             iteration += 1;
         }
-        let rest = Duration::from_millis(100).saturating_sub(cycle.elapsed());
-        std::thread::sleep(rest.min(deadline.saturating_duration_since(Instant::now())));
+        if !uncapped {
+            let rest = Duration::from_millis(100).saturating_sub(cycle.elapsed());
+            std::thread::sleep(rest.min(deadline.saturating_duration_since(Instant::now())));
+        }
     }
 }
 

@@ -271,7 +271,9 @@ function App() {
   }, []);
   useEffect(() => () => clearInterval(timer.current), []);
   const latest = samples.at(-1);
-  const demo = !native || (target === "gpu" && gpu?.source !== "NVML");
+  // Demo runs only in the browser preview, which cannot touch hardware.
+  // The desktop app always runs a real load, even without NVIDIA telemetry.
+  const demo = !native;
   const temperature = (value) =>
     value == null
       ? "—"
@@ -620,7 +622,8 @@ function App() {
                         <strong>
                           {id === "gpu"
                             ? native
-                              ? run?.target === "gpu" && latest
+                              ? run?.target === "gpu" &&
+                                Number.isFinite(latest?.power_draw)
                                 ? `${Math.round(latest.power_draw)} W`
                                 : "—"
                               : "28 W"
@@ -635,7 +638,11 @@ function App() {
                       color={color}
                       values={
                         run?.target === id
-                          ? samples.map((s) => s.gpu_temp)
+                          ? samples.map((s) =>
+                              Number.isFinite(s.gpu_temp)
+                                ? s.gpu_temp
+                                : s.progress,
+                            )
                           : null
                       }
                     />
@@ -866,8 +873,12 @@ function App() {
                   </select>
                 </Field>
                 <Field
-                  label={`Load intensity · ${intensity}%`}
-                  hint="Controls the workload duty cycle"
+                  label={`Load intensity · ${intensity === 100 ? "MAX (uncapped)" : `${intensity}%`}`}
+                  hint={
+                    intensity === 100
+                      ? "Sustained max load: no duty-cycle cap, no temperature auto-stop on desktop"
+                      : "Controls the workload duty cycle"
+                  }
                 >
                   <input
                     aria-label="Load intensity"
@@ -884,7 +895,9 @@ function App() {
                   <Icon name="shield" size={18} />
                   <span>
                     {target === "gpu"
-                      ? `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
+                      ? intensity === 100 && native
+                        ? "MAX load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
+                        : `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
                       : `${run?.threads ?? settings.threads} worker threads. CPU temperature is unavailable; monitor it externally.`}{" "}
                     You can stop at any time.
                   </span>
@@ -936,7 +949,7 @@ function App() {
                       </small>
                       <strong>
                         {target === "gpu"
-                          ? latest
+                          ? Number.isFinite(latest?.power_draw)
                             ? `${Math.round(latest.power_draw)} W`
                             : "—"
                           : latest?.cpu_ops?.toLocaleString() || "—"}
@@ -953,7 +966,7 @@ function App() {
                   <Chart
                     large
                     values={samples.map((s) =>
-                      target === "gpu" || run?.demo ? s.gpu_temp : s.progress,
+                      Number.isFinite(s.gpu_temp) ? s.gpu_temp : s.progress,
                     )}
                   />
                   <div className="chart-caption">
@@ -1164,7 +1177,7 @@ function App() {
                     aria-label="CPU worker threads"
                     type="number"
                     min="1"
-                    max="32"
+                    max={cpu?.logical_threads || 256}
                     value={draft.threads}
                     onChange={(e) =>
                       setDraft({ ...draft, threads: e.target.value })
