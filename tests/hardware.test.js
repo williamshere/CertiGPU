@@ -23,7 +23,7 @@ test("settings bound unsafe input and normalize persisted types", () => {
     {
       ...DEFAULT_SETTINGS,
       duration: 60,
-      threads: 32,
+      threads: 256,
       intensity: 100,
       temperatureLimit: 92,
     },
@@ -37,6 +37,14 @@ test("settings bound unsafe input and normalize persisted types", () => {
     normalizeSettings({ temperatureLimit: "invalid" }).temperatureLimit,
     85,
   );
+});
+
+test("uncapped load settings survive normalization", () => {
+  // 100% intensity is the uncapped mode; the native backend clamps threads
+  // to logical CPUs, so settings validation only needs a wide bound.
+  assert.equal(normalizeSettings({ intensity: 100 }).intensity, 100);
+  assert.equal(normalizeSettings({ threads: 64 }).threads, 64);
+  assert.equal(normalizeSettings({ threads: 9999 }).threads, 256);
 });
 test("unavailable or corrupt storage falls back without breaking startup", () => {
   globalThis.localStorage = { getItem: () => "{invalid json" };

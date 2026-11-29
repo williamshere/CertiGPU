@@ -10,15 +10,15 @@ Free hardware testing and configuration tools built with React, Vite, Tauri 2, R
 
 <!-- coderabbit-ai-generated-section:v1:ff7fbbfff82e4e03d527bc1348746dc3a3d5188dede4e2766a62cbc182ff51e1 -->
 
-NVIDIA NVML supplies telemetry; wgpu must match the monitored GPU. Native testing currently requires one NVIDIA GPU; multiple NVIDIA devices and other vendors are unsupported.
+NVIDIA NVML supplies telemetry; wgpu prefers the monitored GPU. Native testing works best with one NVIDIA GPU (multiple NVIDIA devices are unsupported); without an NVIDIA driver the desktop app still runs a real compute load, but without temperature readings.
 
 <!-- /coderabbit-ai-generated:v1 --> Missing compute contexts or sensors produce errors rather than certification.
-- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose 1–32 workers (bounded by native logical threads), 10–100% duty cycle and 1–60 minutes. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
+- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count, 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs additionally drop the temperature auto-stop while loading all CPU threads. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
 - **Settings:** persistent duration, intensity, CPU workers, GPU temperature cutoff (60–92°C), telemetry interval, temperature units, appearance and local report saving. Defaults apply to new sessions.
 - **Reports:** keep up to 50 reports locally, inspect results and export JSON and local QR payloads for free. QR codes contain an ID and verdict, not a digital signature or online verification link. Stopped, demo, failed and limited-scope runs are labeled explicitly.
 - **Optimization:** customize and export Windows PowerShell power-plan scripts or Linux CPU governor scripts. Templates save previous state before writing and include restore commands. They never change voltage or clock offsets. Higher performance can increase heat and power use; gains depend on hardware and workloads. Linux requires cpufreq policy support and sudo; Windows power plans must exist on the target system.
 
-The browser preview uses explicitly labeled sample devices and simulated sessions. It does not detect or stress local hardware. Use the desktop app for native tests. No results are uploaded.
+The browser preview uses explicitly labeled sample devices and simulated sessions. It does not detect or stress local hardware. Use the desktop app for native tests: it always runs a real load, never a demo. No results are uploaded.
 
 ## Development
 
@@ -42,7 +42,7 @@ npm run tauri build
 
 ## Hardware behavior
 
-Stress tests generate sustained load. Keep vents clear and monitor cooling. GPU workloads abort at the selected edge-temperature limit (never above 92°C); stop requests are checked between bounded GPU dispatches and VRAM readbacks. CPU cancellation is checked between verified batches. Long driver calls can delay cancellation. Hotspot and memory junction sensors are not separately measured.
+Stress tests generate sustained load. Keep vents clear and monitor cooling. GPU workloads abort at the selected edge-temperature limit (never above 92°C), except at 100% intensity, which runs uncapped with no software auto-stop; stop requests are checked between bounded GPU dispatches and VRAM readbacks. CPU cancellation is checked between verified batches. Long driver calls can delay cancellation. Hotspot and memory junction sensors are not separately measured.
 
 This release expands the previous observation-only contract: users may now export scripts that change OS power policy. Scripts are editable and executed manually, outside the application. Review edits and keep saved state until rollback succeeds. Templates refuse to overwrite a previous rollback snapshot. CertiGPU does not execute arbitrary scripts or silently apply tuning.
 
