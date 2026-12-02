@@ -276,6 +276,7 @@ function App() {
   // Demo runs only in the browser preview, which cannot touch hardware.
   // The desktop app always runs a real load, even without NVIDIA telemetry.
   const demo = !native;
+  const gpuTelemetryAvailable = Boolean(gpu?.source?.startsWith("NVML"));
   const temperature = (value) =>
     value == null
       ? "—"
@@ -682,14 +683,14 @@ function App() {
                       "gpu",
                       "GPU stress test",
                       "Compute load, VRAM integrity & thermals",
-                      "15 MIN",
+                      "5 MIN",
                     ],
                     [
                       "cpu",
                       "chip",
                       "CPU stress test",
                       "Multi-thread compute & memory stability",
-                      "15 MIN",
+                      "5 MIN",
                     ],
                   ].map(([id, icon, title, subtitle, badge]) => (
                     <button
@@ -897,9 +898,11 @@ function App() {
                   <Icon name="shield" size={18} />
                   <span>
                     {target === "gpu"
-                      ? intensity === 100 && native
-                        ? "MAX load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
-                        : `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
+                      ? native && !gpuTelemetryAvailable
+                        ? "GPU testing requires live NVIDIA temperature telemetry; CPU testing remains available."
+                        : intensity === 100 && native
+                          ? "MAX load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
+                          : `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
                       : `${run?.threads ?? settings.threads} worker threads. CPU temperature is unavailable; monitor it externally.`}{" "}
                     You can stop at any time.
                   </span>
@@ -916,7 +919,11 @@ function App() {
                 ) : (
                   <button
                     className="button primary full"
-                    disabled={!ready || (native && (!gpu || !cpu))}
+                    disabled={
+                      !ready ||
+                      (native &&
+                        (!gpu || !cpu || (target === "gpu" && !gpuTelemetryAvailable)))
+                    }
                     onClick={startTest}
                   >
                     <Icon name="play" size={16} />

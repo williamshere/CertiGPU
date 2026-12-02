@@ -52,29 +52,28 @@ pub struct GpuContext {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VramTestError {
-    Interrupted,
+    Interrupted(u32),
     SafetyCheck(String),
-    Readback(String),
+    Readback { errors: u32, message: String },
 }
 
 fn check_vram_safety<F>(
     stop: &AtomicBool,
     deadline: std::time::Instant,
+    errors: u32,
     check_temperature: &mut F,
 ) -> Result<(), VramTestError>
 where
     F: FnMut() -> Result<(), String>,
 {
     if stop.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
-        return Err(VramTestError::Interrupted);
+        return Err(VramTestError::Interrupted(errors));
     }
     check_temperature().map_err(VramTestError::SafetyCheck)
 }
 
 impl GpuContext {
-    /// Prefer the NVIDIA device being monitored; otherwise fall back to the
-    /// first available adapter so a real load still runs without NVML
-    /// telemetry (the caller must warn that temperatures are unmeasured).
+    /// Use the same NVIDIA adapter as the NVML temperature monitor.
     pub async fn new(device_name: &str) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let mut adapters = instance.enumerate_adapters(wgpu::Backends::all());
@@ -86,13 +85,9 @@ impl GpuContext {
                     .to_lowercase()
                     .contains(&device_name.to_lowercase().replace("nvidia ", ""))
         });
-        let adapter = match position {
-            Some(index) => adapters.swap_remove(index),
-            None => adapters
-                .into_iter()
-                .next()
-                .ok_or_else(|| "No usable GPU compute adapter found".to_owned())?,
-        };
+        let adapter = position
+            .map(|index| adapters.swap_remove(index))
+            .ok_or_else(|| "No compute adapter matches the monitored NVIDIA GPU".to_owned())?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default(), None)
             .await
@@ -178,11 +173,15 @@ impl GpuContext {
     {
         let mut total_errors = 0u32;
         for pattern in [0u32, u32::MAX, 0xaaaaaaaa, 0x55555555] {
-            check_vram_safety(stop, deadline, &mut check_temperature)?;
-            total_errors += self
+            check_vram_safety(stop, deadline, total_errors, &mut check_temperature)?;
+            let pattern_errors = self
                 .vram_chunk_test(32 * 1024 * 1024, pattern)
                 .await
-                .map_err(VramTestError::Readback)?;
+                .map_err(|message| VramTestError::Readback {
+                    errors: total_errors,
+                    message,
+                })?;
+            total_errors += pattern_errors;
             if total_errors > 64 {
                 break;
             }
@@ -354,11 +353,15 @@ mod tests {
     #[test]
     fn safety_failure_is_not_reclassified_if_stopped_during_callback() {
         let stop = AtomicBool::new(false);
-        let result =
-            check_vram_safety(&stop, Instant::now() + Duration::from_secs(10), &mut || {
+        let result = check_vram_safety(
+            &stop,
+            Instant::now() + Duration::from_secs(10),
+            0,
+            &mut || {
                 stop.store(true, Ordering::SeqCst);
                 Err("sensor lost".into())
-            });
+            },
+        );
         assert_eq!(
             result,
             Err(VramTestError::SafetyCheck("sensor lost".into()))
@@ -369,11 +372,11 @@ mod tests {
     fn interrupted_vram_check_does_not_sample() {
         let stop = AtomicBool::new(false);
         let mut called = false;
-        let result = check_vram_safety(&stop, Instant::now(), &mut || {
+        let result = check_vram_safety(&stop, Instant::now(), 3, &mut || {
             called = true;
             Ok(())
         });
-        assert_eq!(result, Err(VramTestError::Interrupted));
+        assert_eq!(result, Err(VramTestError::Interrupted(3)));
         assert!(!called);
     }
 }
