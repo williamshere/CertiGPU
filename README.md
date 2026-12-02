@@ -10,7 +10,7 @@ Free hardware testing and configuration tools built with React, Vite, Tauri 2, R
 
 <!-- coderabbit-ai-generated-section:v1:ff7fbbfff82e4e03d527bc1348746dc3a3d5188dede4e2766a62cbc182ff51e1 -->
 
-NVIDIA NVML supplies telemetry; wgpu prefers the monitored GPU. Native testing works best with one NVIDIA GPU (multiple NVIDIA devices are unsupported); without an NVIDIA driver the desktop app still runs a real compute load, but without temperature readings.
+NVIDIA NVML supplies telemetry; wgpu runs the load on the monitored GPU. GPU stress tests require live NVIDIA temperature telemetry and stop before loading when it is unavailable. Native testing supports one NVIDIA GPU; multiple NVIDIA devices are unsupported.
 
 <!-- /coderabbit-ai-generated:v1 --> Missing compute contexts or sensors produce errors rather than certification.
 - **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count, 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs additionally drop the temperature auto-stop while loading all CPU threads. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
@@ -18,7 +18,7 @@ NVIDIA NVML supplies telemetry; wgpu prefers the monitored GPU. Native testing w
 - **Reports:** keep up to 50 reports locally, inspect results and export JSON and local QR payloads for free. QR codes contain an ID and verdict, not a digital signature or online verification link. Stopped, demo, failed and limited-scope runs are labeled explicitly.
 - **Optimization:** customize and export Windows PowerShell power-plan scripts or Linux CPU governor scripts. Templates save previous state before writing and include restore commands. They never change voltage or clock offsets. Higher performance can increase heat and power use; gains depend on hardware and workloads. Linux requires cpufreq policy support and sudo; Windows power plans must exist on the target system.
 
-The browser preview uses explicitly labeled sample devices and simulated sessions. It does not detect or stress local hardware. Use the desktop app for native tests: it always runs a real load, never a demo. No results are uploaded.
+The browser preview uses explicitly labeled sample devices and simulated sessions. It does not detect or stress local hardware. The desktop app uses real workloads; GPU testing requires live NVIDIA telemetry, while CPU testing remains available without it. No results are uploaded.
 
 ## Development
 

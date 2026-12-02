@@ -72,6 +72,14 @@ fn duty_cycle_wait_ms(intensity: u64, elapsed_ms: u64) -> u64 {
     (elapsed_ms as f64 * (100 - intensity.min(100)) as f64 / intensity.max(1) as f64) as u64
 }
 
+fn require_gpu_telemetry(available: bool) -> Result<(), String> {
+    if available {
+        Ok(())
+    } else {
+        Err("GPU temperature telemetry is unavailable; refusing to run an unmonitored GPU stress test.".into())
+    }
+}
+
 fn begin(state: &TestState) -> Result<Arc<AtomicBool>, String> {
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("A hardware test is already running".into());
@@ -222,10 +230,14 @@ async fn run_cpu(
     }
     let stopped = stop.load(Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
+    let mut worker_error = None;
     for handle in handles {
-        handle
-            .await
-            .map_err(|e| format!("CPU worker failed: {e}"))?;
+        if let Err(error) = handle.await {
+            worker_error.get_or_insert_with(|| format!("CPU worker failed: {error}"));
+        }
+    }
+    if let Some(error) = worker_error {
+        return Err(error);
     }
     let errors = errors.load(Ordering::Relaxed);
     let verdict = if errors > 0 {
@@ -261,11 +273,10 @@ async fn run_gpu(
     let uncapped = intensity >= 100;
     let mut gpu = Gpu::detect();
     let telemetry_ok = gpu.is_real();
-    if telemetry_ok {
-        if let Gpu::Real(nvml) = &gpu {
-            if nvml.device_count().map_err(|e| e.to_string())? != 1 {
-                return Err("GPU testing currently requires a single NVIDIA device to match telemetry and compute reliably.".into());
-            }
+    require_gpu_telemetry(telemetry_ok)?;
+    if let Gpu::Real(nvml) = &gpu {
+        if nvml.device_count().map_err(|e| e.to_string())? != 1 {
+            return Err("GPU testing currently requires a single NVIDIA device to match telemetry and compute reliably.".into());
         }
     }
     let ctx = stress::GpuContext::new(&gpu.info().name).await?;
@@ -277,6 +288,7 @@ async fn run_gpu(
     let mut vram_errors = None;
     let mut overheated = false;
     let mut compute_dispatches = 0u64;
+    let mut run_error = None;
     // Max out the CPU alongside the GPU so one run loads both to 100%.
     let cpu_threads = cpu::logical_threads();
     let cpu_batches = Arc::new(AtomicU64::new(0));
@@ -310,10 +322,18 @@ async fn run_gpu(
     while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
         if Instant::now() >= next_sample {
             if telemetry_ok {
-                let sample =
-                    gpu.sample((start.elapsed().as_secs_f64() / seconds as f64 * 100.0).min(100.0))?;
+                let sample = match gpu
+                    .sample((start.elapsed().as_secs_f64() / seconds as f64 * 100.0).min(100.0))
+                {
+                    Ok(sample) => sample,
+                    Err(error) => {
+                        run_error = Some(error.to_string());
+                        break;
+                    }
+                };
                 if sample.gpu_temp <= 0.0 {
-                    return Err("GPU temperature sensor unavailable; test aborted.".into());
+                    run_error = Some("GPU temperature sensor unavailable; test aborted.".into());
+                    break;
                 }
                 peak = peak.max(sample.gpu_temp);
                 temps.push(sample.gpu_temp);
@@ -362,15 +382,19 @@ async fn run_gpu(
                     Ok(())
                 })
                 .await;
-            match handle_vram_result(
-                result,
-                overheated,
-                stop.load(Ordering::SeqCst) || Instant::now() >= deadline,
-            )? {
-                Some(n) => {
-                    vram_errors = Some(vram_errors.unwrap_or(0u32).saturating_add(n));
+            let interrupted = stop.load(Ordering::SeqCst) || Instant::now() >= deadline;
+            match handle_vram_result(result, overheated, interrupted) {
+                Err(error) => {
+                    run_error = Some(error);
+                    break;
                 }
-                None => break,
+                Ok(Some(n)) => {
+                    vram_errors = Some(vram_errors.unwrap_or(0u32).saturating_add(n));
+                    if interrupted {
+                        break;
+                    }
+                }
+                Ok(None) => break,
             }
             if vram_errors.unwrap_or(0) > 0 {
                 break;
@@ -407,10 +431,14 @@ async fn run_gpu(
     }
     let stopped = stop.load(Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
+    let mut worker_error = None;
     for handle in cpu_handles {
-        handle
-            .await
-            .map_err(|e| format!("CPU worker failed: {e}"))?;
+        if let Err(error) = handle.await {
+            worker_error.get_or_insert_with(|| format!("CPU worker failed: {error}"));
+        }
+    }
+    if let Some(error) = run_error.or(worker_error) {
+        return Err(error);
     }
     let cpu_err_count = cpu_errors.load(Ordering::Relaxed);
     let cpu_batch_count = cpu_batches.load(Ordering::Relaxed);
@@ -572,9 +600,9 @@ fn handle_vram_result(
         Ok(n) => Ok(Some(n)),
         Err(_) if overheated => Ok(None),
         Err(stress::VramTestError::SafetyCheck(e)) => Err(e),
-        Err(stress::VramTestError::Interrupted) => Ok(None),
-        Err(stress::VramTestError::Readback(_)) if interrupted => Ok(None),
-        Err(stress::VramTestError::Readback(e)) => Err(e),
+        Err(stress::VramTestError::Interrupted(errors)) => Ok(Some(errors)),
+        Err(stress::VramTestError::Readback { errors, .. }) if interrupted => Ok(Some(errors)),
+        Err(stress::VramTestError::Readback { message, .. }) => Err(message),
     }
 }
 
@@ -595,21 +623,45 @@ mod tests {
     fn vram_result_preserves_interruption_and_overheat_behavior() {
         use stress::VramTestError::*;
         assert_eq!(handle_vram_result(Ok(3), false, true), Ok(Some(3)));
-        assert_eq!(handle_vram_result(Err(Interrupted), false, true), Ok(None));
+        assert_eq!(
+            handle_vram_result(Err(Interrupted(3)), false, true),
+            Ok(Some(3))
+        );
         assert_eq!(
             handle_vram_result(Err(SafetyCheck("limit".into())), true, true),
             Ok(None)
         );
         assert_eq!(
-            handle_vram_result(Err(Readback("readback".into())), false, true),
-            Ok(None)
+            handle_vram_result(
+                Err(Readback {
+                    errors: 4,
+                    message: "readback".into()
+                }),
+                false,
+                true
+            ),
+            Ok(Some(4))
         );
         assert_eq!(
-            handle_vram_result(Err(Readback("readback".into())), false, false),
+            handle_vram_result(
+                Err(Readback {
+                    errors: 4,
+                    message: "readback".into()
+                }),
+                false,
+                false
+            ),
             Err("readback".into())
         );
     }
 
+    #[test]
+    fn gpu_run_requires_temperature_telemetry() {
+        assert!(require_gpu_telemetry(true).is_ok());
+        assert!(require_gpu_telemetry(false)
+            .unwrap_err()
+            .contains("telemetry"));
+    }
     #[test]
     fn test_health_assessment_stopped() {
         let (score, verdict, _) = health_assessment(0, false, true, 50.0, 60.0, false);
