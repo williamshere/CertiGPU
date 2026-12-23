@@ -57,5 +57,17 @@ Power-policy references: [Microsoft powercfg](https://learn.microsoft.com/en-us/
 - `src-tauri/src/gpu.rs`: NVIDIA detection and telemetry
 - `src-tauri/src/stress.rs`: GPU compute and VRAM readback
 
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers and reviewers: [@williamshere](https://github.com/williamshere)
+- Approvers: [@williamshere](https://github.com/williamshere)
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 <!-- /coderabbit-ai-generated:v1 -->
