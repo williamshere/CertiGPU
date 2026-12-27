@@ -43,21 +43,45 @@ struct CpuInfo {
 async fn get_gpu_info() -> Result<GpuInfo, String> {
     Ok(Gpu::detect().info())
 }
+fn detect_cpu_name() -> String {
+    if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+        if let Some(name) = text.lines().find_map(|line| {
+            line.strip_prefix("model name")
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(_, name)| name.trim().to_owned())
+        }) {
+            return name;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(output) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "/v",
+                "ProcessorNameString",
+            ])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(name) = text.lines().find_map(|line| {
+                let (_, rest) = line.split_once("REG_SZ")?;
+                let trimmed = rest.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }) {
+                return name;
+            }
+        }
+    }
+    std::env::var("PROCESSOR_IDENTIFIER")
+        .unwrap_or_else(|_| format!("{} processor", std::env::consts::ARCH))
+}
+
 #[tauri::command]
 fn get_cpu_info() -> CpuInfo {
-    let name = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("model name")
-                    .and_then(|rest| rest.split_once(':'))
-                    .map(|(_, name)| name.trim().to_owned())
-            })
-        })
-        .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
-        .unwrap_or_else(|| format!("{} processor", std::env::consts::ARCH));
     CpuInfo {
-        name,
+        name: detect_cpu_name(),
         logical_threads: cpu::logical_threads(),
         arch: std::env::consts::ARCH.into(),
     }
@@ -132,6 +156,7 @@ async fn start_certification(
     intensity: Option<u64>,
     temperature_limit: Option<f64>,
     sample_ms: Option<u64>,
+    include_cpu: Option<bool>,
 ) -> Result<(), String> {
     let workload = workload.unwrap_or_else(|| "full".into());
     if !["full", "compute", "vram"].contains(&workload.as_str()) {
@@ -153,6 +178,7 @@ async fn start_certification(
             intensity.unwrap_or(80).clamp(10, 100),
             limit,
             sample_ms.unwrap_or(1000).clamp(500, 2000),
+            include_cpu.unwrap_or(false),
         ),
     );
     Ok(())
@@ -171,6 +197,7 @@ async fn start_cpu_test(
     if !["mixed", "integer", "float", "memory"].contains(&workload.as_str()) {
         return Err("Unknown CPU workload".into());
     }
+    let max_threads = cpu::logical_threads();
     let stop = begin(&state)?;
     launch(
         app.clone(),
@@ -181,7 +208,7 @@ async fn start_cpu_test(
             duration_secs.unwrap_or(300).clamp(60, 3600),
             workload,
             intensity.unwrap_or(80).clamp(10, 100),
-            threads.unwrap_or(4).clamp(1, cpu::logical_threads()),
+            threads.unwrap_or(max_threads).clamp(1, max_threads),
             sample_ms.unwrap_or(1000).clamp(500, 2000),
         ),
     );
@@ -193,6 +220,35 @@ async fn stop_certification(state: State<'_, TestState>) -> Result<(), String> {
     Ok(())
 }
 
+fn spawn_cpu_workers(
+    threads: usize,
+    stop: &Arc<AtomicBool>,
+    batches: &Arc<AtomicU64>,
+    errors: &Arc<AtomicU64>,
+    workload: &str,
+    intensity: u64,
+    deadline: Instant,
+) -> Vec<std::thread::JoinHandle<()>> {
+    // Dedicated OS threads prevent CPU stress loops from starving Tokio's
+    // spawn_blocking pool or GPU dispatch/telemetry tasks.
+    (0..threads)
+        .map(|index| {
+            let (stop, batches, errors, workload) = (
+                stop.clone(),
+                batches.clone(),
+                errors.clone(),
+                workload.to_owned(),
+            );
+            std::thread::Builder::new()
+                .name(format!("certigpu-cpu-{index}"))
+                .spawn(move || {
+                    cpu::run_worker(stop, batches, errors, workload, intensity, deadline)
+                })
+                .expect("failed to spawn CPU worker thread")
+        })
+        .collect()
+}
+
 async fn run_cpu(
     app: tauri::AppHandle,
     stop: Arc<AtomicBool>,
@@ -202,24 +258,20 @@ async fn run_cpu(
     threads: usize,
     sample_ms: u64,
 ) -> Result<Report, String> {
-    let _ = app.emit("test-log", format!("CPU {workload}: {threads} threads at {intensity}% duty cycle. Temperature monitoring unavailable; monitor externally."));
+    let mode = if intensity >= 100 {
+        "MAX (uncapped)".to_owned()
+    } else {
+        format!("{intensity}% duty cycle")
+    };
+    let _ = app.emit(
+        "test-log",
+        format!("CPU {workload}: {threads} threads at {mode}. Temperature monitoring unavailable; monitor externally."),
+    );
     let batches = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let deadline = start + Duration::from_secs(seconds);
-    let handles: Vec<_> = (0..threads)
-        .map(|_| {
-            let (stop, batches, errors, workload) = (
-                stop.clone(),
-                batches.clone(),
-                errors.clone(),
-                workload.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                cpu::run_worker(stop, batches, errors, workload, intensity, deadline)
-            })
-        })
-        .collect();
+    let handles = spawn_cpu_workers(threads, &stop, &batches, &errors, &workload, intensity, deadline);
     let mut ticker = tokio::time::interval(Duration::from_millis(sample_ms));
     while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
         ticker.tick().await;
@@ -232,8 +284,8 @@ async fn run_cpu(
     stop.store(true, Ordering::SeqCst);
     let mut worker_error = None;
     for handle in handles {
-        if let Err(error) = handle.await {
-            worker_error.get_or_insert_with(|| format!("CPU worker failed: {error}"));
+        if handle.join().is_err() {
+            worker_error.get_or_insert_with(|| "CPU worker thread panicked".to_owned());
         }
     }
     if let Some(error) = worker_error {
@@ -265,6 +317,7 @@ async fn run_gpu(
     intensity: u64,
     limit: f64,
     sample_ms: u64,
+    include_cpu: bool,
 ) -> Result<Report, String> {
     // Intensity 100% is the uncapped mode: no duty-cycle idling and no
     // software temperature cutoff, so the load runs at the hardware's own
@@ -279,7 +332,11 @@ async fn run_gpu(
             return Err("GPU testing currently requires a single NVIDIA device to match telemetry and compute reliably.".into());
         }
     }
-    let ctx = stress::GpuContext::new(&gpu.info().name).await?;
+    let gpu_info = gpu.info();
+    let ctx = stress::GpuContext::new(&gpu_info.name).await?;
+    let adapter = ctx.adapter_info();
+    let vram_test_bytes = stress::recommended_vram_bytes(gpu.free_vram_mb());
+    let vram_test_mib = vram_test_bytes / (1024 * 1024);
     let start = Instant::now();
     let deadline = start + Duration::from_secs(seconds);
     let mut temps = Vec::new();
@@ -289,27 +346,48 @@ async fn run_gpu(
     let mut overheated = false;
     let mut compute_dispatches = 0u64;
     let mut run_error = None;
-    // Max out the CPU alongside the GPU so one run loads both to 100%.
-    let cpu_threads = cpu::logical_threads();
     let cpu_batches = Arc::new(AtomicU64::new(0));
     let cpu_errors = Arc::new(AtomicU64::new(0));
-    let cpu_handles: Vec<_> = (0..cpu_threads)
-        .map(|_| {
-            let (stop, batches, errors) =
-                (stop.clone(), cpu_batches.clone(), cpu_errors.clone());
-            tokio::task::spawn_blocking(move || {
-                cpu::run_worker(stop, batches, errors, "mixed".into(), 100, deadline)
-            })
-        })
-        .collect();
+    // Only load CPU threads when explicitly requested (combined GPU + CPU mode).
+    // GPU-only runs keep the CPU free so the GPU stays saturated at ~100%.
+    let cpu_threads = if include_cpu {
+        cpu::logical_threads()
+    } else {
+        0
+    };
+    let cpu_handles = if include_cpu {
+        spawn_cpu_workers(
+            cpu_threads,
+            &stop,
+            &cpu_batches,
+            &cpu_errors,
+            "mixed",
+            intensity,
+            deadline,
+        )
+    } else {
+        Vec::new()
+    };
     let mode_note = if uncapped {
-        "sustained max load; no software temperature cutoff".to_owned()
+        "sustained MAX load; no software temperature cutoff".to_owned()
     } else {
         format!("{intensity}% duty cycle; thermal cutoff {limit:.0}°C")
     };
+    let cpu_note = if include_cpu {
+        format!("Combined CPU load on {cpu_threads} threads.")
+    } else {
+        "GPU-only mode (CPU unloaded).".to_owned()
+    };
     let _ = app.emit(
         "test-log",
-        format!("GPU {workload}: {seconds}s, {mode_note}. CPU load on {cpu_threads} threads."),
+        format!(
+            "Adapter: {} ({}, {}).",
+            adapter.name, adapter.backend, adapter.device_type
+        ),
+    );
+    let _ = app.emit(
+        "test-log",
+        format!("GPU {workload}: {seconds}s, {mode_note}. {cpu_note}"),
     );
     if !telemetry_ok {
         let _ = app.emit(
@@ -362,11 +440,12 @@ async fn run_gpu(
         if workload == "vram" || (workload == "full" && vram_errors.is_none()) {
             let _ = app.emit(
                 "test-log",
-                "Verifying VRAM: zero, all-one, alternating and address patterns (32 MiB window)."
-                    .to_owned(),
+                format!(
+                    "Verifying VRAM: zero, all-one, alternating and address patterns ({vram_test_mib} MiB in 32 MiB chunks)."
+                ),
             );
             let result = ctx
-                .vram_pattern_test(&stop, deadline, || {
+                .vram_pattern_test(vram_test_bytes, &stop, deadline, || {
                     if !telemetry_ok {
                         return Ok(());
                     }
@@ -399,7 +478,10 @@ async fn run_gpu(
             if vram_errors.unwrap_or(0) > 0 {
                 break;
             }
-            let _ = app.emit("test-log", "VRAM pass complete: 0 errors.".to_owned());
+            let _ = app.emit(
+                "test-log",
+                format!("VRAM pass complete ({vram_test_mib} MiB): 0 errors."),
+            );
         } else if uncapped {
             ctx.burn_burst();
             compute_dispatches += 1;
@@ -433,8 +515,8 @@ async fn run_gpu(
     stop.store(true, Ordering::SeqCst);
     let mut worker_error = None;
     for handle in cpu_handles {
-        if let Err(error) = handle.await {
-            worker_error.get_or_insert_with(|| format!("CPU worker failed: {error}"));
+        if handle.join().is_err() {
+            worker_error.get_or_insert_with(|| "CPU worker thread panicked".to_owned());
         }
     }
     if let Some(error) = run_error.or(worker_error) {
@@ -461,7 +543,7 @@ async fn run_gpu(
     if !telemetry_ok {
         score = 0;
         verdict = "COMPLETED".into();
-        summary = format!("Full GPU + CPU load completed ({cpu_batch_count} verified CPU batches). GPU temperature was not measured (no NVIDIA driver); monitor cooling externally.");
+        summary = format!("GPU load completed ({cpu_batch_count} verified CPU batches). GPU temperature was not measured (no NVIDIA driver); monitor cooling externally.");
     } else {
         if overheated {
             summary =
@@ -476,23 +558,25 @@ async fn run_gpu(
             verdict = "COMPLETED — LIMITED SCOPE".into();
             summary = format!("{workload} workload completed. A full compute and VRAM run is required for certification.");
         }
-        if gpu.info().is_fake {
+        if gpu_info.is_fake {
             score = 0;
             verdict = "IDENTITY CHECK FAILED".into();
-            summary = gpu.info().fake_reason;
+            summary = gpu_info.fake_reason;
         }
     }
-    if cpu_err_count > 0 {
+    if include_cpu && cpu_err_count > 0 {
         score = 0;
         verdict = "FAILED — CPU ERRORS".into();
         summary = format!("{cpu_err_count} CPU verification errors during the combined GPU + CPU run ({cpu_batch_count} batches). The GPU load stopped with it.");
     }
     let _ = app.emit(
         "test-log",
-        if telemetry_ok {
+        if telemetry_ok && include_cpu {
             format!("{verdict}. Peak {peak:.1}°C, {cpu_batch_count} CPU batches.")
+        } else if telemetry_ok {
+            format!("{verdict}. Peak {peak:.1}°C, {compute_dispatches} compute bursts.")
         } else {
-            format!("{verdict}. {cpu_batch_count} CPU batches, GPU temperature unmeasured.")
+            format!("{verdict}. GPU temperature unmeasured.")
         },
     );
     Ok(Report {
@@ -504,14 +588,18 @@ async fn run_gpu(
         avg_temp: if telemetry_ok { Some(avg) } else { None },
         max_hotspot: if telemetry_ok { Some(peak) } else { None },
         vram_errors,
-        cpu_errors: Some(cpu_err_count),
+        cpu_errors: if include_cpu {
+            Some(cpu_err_count)
+        } else {
+            None
+        },
         perf_vs_avg: if telemetry_ok {
             format!(
                 "{:.0} MHz average graphics clock",
                 clock_sum / temps.len() as f64
             )
         } else {
-            format!("{cpu_batch_count} verified CPU batches")
+            format!("{compute_dispatches} compute bursts")
         },
     })
 }

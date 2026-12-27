@@ -41,6 +41,8 @@ pub struct Telemetry {
     /// NVML reports fan speed as a percentage of max, not RPM.
     pub fan_percent: f64,
     pub vram_used_mb: f64,
+    pub vram_free_mb: f64,
+    pub gpu_util: f64,
     pub progress: f64,
 }
 
@@ -204,6 +206,17 @@ impl Gpu {
         }
     }
 
+    pub fn free_vram_mb(&self) -> Option<f64> {
+        match self {
+            Gpu::Real(nvml) => nvml
+                .device_by_index(0)
+                .ok()
+                .and_then(|dev| dev.memory_info().ok())
+                .map(|m| m.free as f64 / 1_048_576.0),
+            Gpu::Simulated { .. } => Some(4096.0),
+        }
+    }
+
     /// Sample one telemetry point. `progress` is 0–100 and is echoed back so
     /// the frontend can drive its progress bar from the same payload.
     pub fn sample(&mut self, progress: f64) -> Result<Telemetry, String> {
@@ -217,6 +230,7 @@ impl Gpu {
                     .map_err(|error| format!("GPU temperature sensor unavailable: {error}"))?
                     as f64;
                 let mem = dev.memory_info().ok();
+                let util = dev.utilization_rates().ok();
                 Ok(Telemetry {
                     gpu_temp,
                     // NVML exposes only the edge temperature; hotspot/memory track
@@ -227,7 +241,9 @@ impl Gpu {
                     power_limit: dev.enforced_power_limit().unwrap_or(0) as f64 / 1000.0,
                     clock_mhz: dev.clock(Clock::Graphics, ClockId::Current).unwrap_or(0) as f64,
                     fan_percent: dev.fan_speed(0).unwrap_or(0) as f64,
-                    vram_used_mb: mem.map(|m| m.used as f64 / 1_048_576.0).unwrap_or(0.0),
+                    vram_used_mb: mem.as_ref().map(|m| m.used as f64 / 1_048_576.0).unwrap_or(0.0),
+                    vram_free_mb: mem.as_ref().map(|m| m.free as f64 / 1_048_576.0).unwrap_or(0.0),
+                    gpu_util: util.map(|u| u.gpu as f64).unwrap_or(0.0),
                     progress,
                 })
             }
@@ -245,6 +261,8 @@ impl Gpu {
                     clock_mhz: 1500.0 + 1050.0 * load_factor,
                     fan_percent: 30.0 + 45.0 * load_factor,
                     vram_used_mb: 450.0 + 3200.0 * load_factor,
+                    vram_free_mb: (12288.0 - (450.0 + 3200.0 * load_factor)).max(0.0),
+                    gpu_util: (load_factor * 100.0).min(100.0),
                     progress,
                 })
             }

@@ -6,14 +6,14 @@ Free hardware testing and configuration tools built with React, Vite, Tauri 2, R
 
 ## Tools
 
-- **GPU tests:** full compute and VRAM run, compute-only stress, or repeated VRAM integrity passes. Four address/XOR patterns are verified in a bounded 32 MiB window (128 MiB of transfers per pass, not a full-capacity VRAM test). <!-- coderabbit-ai-generated:v1 -->
+- **GPU tests:** full compute and VRAM run, compute-only stress, or repeated VRAM integrity passes. Four address/XOR patterns are verified using a reusable shader/buffer pipeline across a dynamic window of up to 512 MiB (40% of reported free VRAM, in 32 MiB chunks; not a full-capacity VRAM test). GPU compute uses a mixed INT32 + FP32 FMA shader and runs **GPU-only by default** so the CPU stays unloaded and the GPU can reach ~100% utilization; enable **Also load CPU (combined test)** on the Stress tests page to run both together. <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:ff7fbbfff82e4e03d527bc1348746dc3a3d5188dede4e2766a62cbc182ff51e1 -->
 
-NVIDIA NVML supplies telemetry; wgpu runs the load on the monitored GPU. GPU stress tests require live NVIDIA temperature telemetry and stop before loading when it is unavailable. Native testing supports one NVIDIA GPU; multiple NVIDIA devices are unsupported.
+NVIDIA NVML supplies live telemetry (temperature, GPU utilization %, power draw, clocks, fan %, free/used VRAM); wgpu selects the matching discrete NVIDIA GPU (preferring Vulkan/DX12 and rejecting CPU/software adapters). GPU stress tests require live NVIDIA temperature telemetry and stop before loading when it is unavailable. Native testing supports one NVIDIA GPU; multiple NVIDIA devices are unsupported.
 
 <!-- /coderabbit-ai-generated:v1 --> Missing compute contexts or sensors produce errors rather than certification.
-- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count, 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs additionally drop the temperature auto-stop while loading all CPU threads. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
+- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count (defaults to all logical threads when no saved preference exists, editable right on the Stress tests page), 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs at 100% additionally drop the temperature auto-stop. CPU workers run on dedicated OS threads so they do not starve Tokio or GPU dispatch. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
 - **Settings:** persistent duration, intensity, CPU workers, GPU temperature cutoff (60–92°C), telemetry interval, temperature units, appearance and local report saving. Defaults apply to new sessions.
 - **Reports:** keep up to 50 reports locally, inspect results and export JSON and local QR payloads for free. QR codes contain an ID and verdict, not a digital signature or online verification link. Stopped, demo, failed and limited-scope runs are labeled explicitly.
 - **Optimization:** customize and export Windows PowerShell power-plan scripts or Linux CPU governor scripts. Templates save previous state before writing and include restore commands. They never change voltage or clock offsets. Higher performance can increase heat and power use; gains depend on hardware and workloads. Linux requires cpufreq policy support and sudo; Windows power plans must exist on the target system.
@@ -38,6 +38,12 @@ python src-tauri/icons/generate_icons.py
 npm run tauri dev
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri build
+```
+
+Keep `@tauri-apps/api`, `@tauri-apps/cli`, and the `tauri` Rust crate on the same major/minor version (currently `2.13.x`) to avoid Tauri CLI version-mismatch errors. For GPU verification on a real NVIDIA card, run:
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml real_gpu_burn_and_vram_probe -- --ignored --nocapture
 ```
 
 ## Hardware behavior

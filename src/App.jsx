@@ -148,6 +148,8 @@ function App() {
   const [workload, setWorkload] = useState("full");
   const [duration, setDuration] = useState(settings.duration);
   const [intensity, setIntensity] = useState(settings.intensity);
+  const [threads, setThreads] = useState(settings.threads);
+  const [includeCpu, setIncludeCpu] = useState(false);
   const [reports, setReports] = useState(() => {
     const saved = readSaved("certigpu-reports", []);
     return Array.isArray(saved)
@@ -259,6 +261,14 @@ function App() {
         if (!disposed) {
           setGpu(gpuInfo);
           setCpu(cpuInfo);
+          // Default CPU tests to all logical threads when no saved preference exists
+          // so users get full 100% CPU testing out of the box.
+          if (
+            cpuInfo?.logical_threads &&
+            !readSaved("certigpu-settings", null)?.threads
+          ) {
+            setThreads(cpuInfo.logical_threads);
+          }
         }
       } catch (e) {
         if (!disposed) notify(`Hardware connection failed: ${e}`);
@@ -301,7 +311,11 @@ function App() {
       duration,
       intensity,
       temperatureLimit: settings.temperatureLimit,
-      threads: settings.threads,
+      threads:
+        target === "cpu"
+          ? Math.min(threads, cpu?.logical_threads || threads)
+          : settings.threads,
+      includeCpu: target === "gpu" ? includeCpu : false,
       demo,
       started: Date.now(),
     };
@@ -344,6 +358,7 @@ function App() {
             power_draw: 45 + intensity * 1.6,
             clock_mhz: 2100 + Math.sin(elapsed) * 30,
             fan_percent: 35 + (elapsed % 20),
+            gpu_util: Math.min(100, intensity),
             cpu_ops: Math.round(elapsed * intensity * 320),
           },
         ]);
@@ -359,8 +374,9 @@ function App() {
             workload,
             intensity,
             temperatureLimit: settings.temperatureLimit,
-            threads: settings.threads,
+            threads: active.threads,
             sampleMs: settings.sampleMs,
+            includeCpu: active.includeCpu,
           },
         );
       } catch (e) {
@@ -390,6 +406,7 @@ function App() {
       if (!runRef.current) {
         setDuration(next.duration);
         setIntensity(next.intensity);
+        setThreads(next.threads);
       }
       notify("Settings saved. Defaults apply to your next test.");
     } catch {
@@ -894,6 +911,45 @@ function App() {
                     onChange={(e) => setIntensity(Number(e.target.value))}
                   />
                 </Field>
+                {target === "gpu" ? (
+                  <Field
+                    label="Also load CPU (combined test)"
+                    hint="Off = GPU-only (recommended for 100% GPU usage)"
+                  >
+                    <Switch
+                      label="Also load CPU"
+                      value={includeCpu}
+                      onChange={(value) => {
+                        if (!runRef.current) setIncludeCpu(value);
+                      }}
+                    />
+                  </Field>
+                ) : (
+                  <Field
+                    label={`CPU threads · ${threads}/${cpu?.logical_threads || 256}`}
+                    hint="Use all logical threads for 100% CPU usage"
+                  >
+                    <input
+                      aria-label="CPU threads"
+                      type="number"
+                      min="1"
+                      max={cpu?.logical_threads || 256}
+                      value={threads}
+                      disabled={!!run}
+                      onChange={(e) =>
+                        setThreads(
+                          Math.max(
+                            1,
+                            Math.min(
+                              cpu?.logical_threads || 256,
+                              Number(e.target.value) || 1,
+                            ),
+                          ),
+                        )
+                      }
+                    />
+                  </Field>
+                )}
                 <div className="config-note">
                   <Icon name="shield" size={18} />
                   <span>
@@ -901,9 +957,11 @@ function App() {
                       ? native && !gpuTelemetryAvailable
                         ? "GPU testing requires live NVIDIA temperature telemetry; CPU testing remains available."
                         : intensity === 100 && native
-                          ? "MAX load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
+                          ? includeCpu
+                            ? "MAX combined load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
+                            : "MAX GPU-only load: no temperature auto-stop. CPU stays unloaded so the GPU can hit 100%. Keep vents clear."
                           : `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
-                      : `${run?.threads ?? settings.threads} worker threads. CPU temperature is unavailable; monitor it externally.`}{" "}
+                      : `${run?.threads ?? threads} worker threads. CPU temperature is unavailable; monitor it externally.`}{" "}
                     You can stop at any time.
                   </span>
                 </div>
@@ -954,13 +1012,15 @@ function App() {
                     </div>
                     <div>
                       <small>
-                        {target === "gpu" ? "POWER DRAW" : "VERIFIED BATCHES"}
+                        {target === "gpu" ? "GPU LOAD / POWER" : "VERIFIED BATCHES"}
                       </small>
                       <strong>
                         {target === "gpu"
-                          ? Number.isFinite(latest?.power_draw)
-                            ? `${Math.round(latest.power_draw)} W`
-                            : "—"
+                          ? Number.isFinite(latest?.gpu_util)
+                            ? `${Math.round(latest.gpu_util)}% · ${Math.round(latest?.power_draw ?? 0)} W`
+                            : Number.isFinite(latest?.power_draw)
+                              ? `${Math.round(latest.power_draw)} W`
+                              : "—"
                           : latest?.cpu_ops?.toLocaleString() || "—"}
                       </strong>
                     </div>
