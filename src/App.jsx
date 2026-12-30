@@ -56,18 +56,27 @@ function Icon({ name, size = 19, ...props }) {
   );
 }
 function Chart({ values, color = "#49d6b0", large = false }) {
-  const data =
-    values?.length > 1
-      ? values
-      : Array.from(
-          { length: 48 },
-          (_, i) => 30 + Math.sin(i * 0.65) * 5 + Math.cos(i * 1.7) * 3,
-        );
+  const hasReal = values?.length > 1;
+  const data = hasReal
+    ? values
+    : Array.from(
+        { length: 48 },
+        (_, i) => 30 + Math.sin(i * 0.65) * 5 + Math.cos(i * 1.7) * 3,
+      );
+  const rawMin = Math.min(...data);
+  const rawMax = Math.max(...data);
+  const span = Math.max(rawMax - rawMin, hasReal ? 8 : 20);
+  const pad = hasReal ? span * 0.15 : 0;
+  const lo = hasReal ? rawMin - pad : 0;
+  const hi = hasReal ? rawMax + pad : 100;
+  const denom = Math.max(hi - lo, 1);
   const points = data
-    .map(
-      (v, i) =>
-        `${(i / (data.length - 1)) * 600},${120 - Math.max(0, Math.min(100, v))}`,
-    )
+    .map((v, i) => {
+      const x = (i / (data.length - 1)) * 600;
+      const norm = (v - lo) / denom;
+      const y = 120 - Math.max(0, Math.min(1, norm)) * 108;
+      return `${x},${y}`;
+    })
     .join(" ");
   const id = React.useId().replace(/:/g, "");
   return (
@@ -143,6 +152,9 @@ function App() {
   );
   const [draft, setDraft] = useState(settings);
   const [gpu, setGpu] = useState(null);
+  const [gpus, setGpus] = useState([]);
+  const [selectedGpuIndex, setSelectedGpuIndex] = useState(0);
+  const [liveSensors, setLiveSensors] = useState(null);
   const [cpu, setCpu] = useState(null);
   const [target, setTarget] = useState("gpu");
   const [workload, setWorkload] = useState("full");
@@ -203,7 +215,7 @@ function App() {
         ? "Demo"
         : active.target === "cpu"
           ? "Native CPU"
-          : gpu?.source || "Native GPU",
+          : activeGpu?.source || "Native GPU",
     };
     setSelectedReport(result);
     setReports((prev) => {
@@ -254,12 +266,19 @@ function App() {
           listenersReady.current = true;
           setReady(true);
         }
-        const [gpuInfo, cpuInfo] = await Promise.all([
-          invoke("get_gpu_info"),
+        const [gpuList, cpuInfo] = await Promise.all([
+          invoke("get_gpus"),
           invoke("get_cpu_info"),
         ]);
         if (!disposed) {
-          setGpu(gpuInfo);
+          const list = Array.isArray(gpuList) ? gpuList : [];
+          setGpus(list);
+          const primary =
+            list.find((g) => g.supports_telemetry) || list[0] || null;
+          if (primary) {
+            setGpu(primary);
+            setSelectedGpuIndex(primary.index);
+          }
           setCpu(cpuInfo);
           // Default CPU tests to all logical threads when no saved preference exists
           // so users get full 100% CPU testing out of the box.
@@ -268,6 +287,14 @@ function App() {
             !readSaved("certigpu-settings", null)?.threads
           ) {
             setThreads(cpuInfo.logical_threads);
+          }
+        }
+        if (!disposed) {
+          try {
+            const snap = await invoke("get_system_sensors");
+            if (!disposed && snap) setLiveSensors(snap);
+          } catch {
+            // Optional live polling; ignore transient sensor errors.
           }
         }
       } catch (e) {
@@ -281,12 +308,36 @@ function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, []);
+  useEffect(() => {
+    if (!native) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const snap = await invoke("get_system_sensors");
+        if (!cancelled && snap) setLiveSensors(snap);
+      } catch {
+        // Ignore transient sensor poll failures.
+      }
+    };
+    const id = setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
   useEffect(() => () => clearInterval(timer.current), []);
   const latest = samples.at(-1);
+  const activeGpu =
+    gpus.find((g) => g.index === selectedGpuIndex) || gpu || null;
+  const activeGpuSnap =
+    liveSensors?.gpus?.find((s) => s.index === activeGpu?.index) || null;
+  const liveCpu = liveSensors?.cpu || null;
   // Demo runs only in the browser preview, which cannot touch hardware.
   // The desktop app always runs a real load, even without NVIDIA telemetry.
   const demo = !native;
-  const gpuTelemetryAvailable = Boolean(gpu?.source?.startsWith("NVML"));
+  const gpuTelemetryAvailable = Boolean(
+    activeGpu?.supports_telemetry || activeGpu?.source?.startsWith("NVML"),
+  );
   const temperature = (value) =>
     value == null
       ? "—"
@@ -316,6 +367,7 @@ function App() {
           ? Math.min(threads, cpu?.logical_threads || threads)
           : settings.threads,
       includeCpu: target === "gpu" ? includeCpu : false,
+      gpuIndex: target === "gpu" ? selectedGpuIndex : 0,
       demo,
       started: Date.now(),
     };
@@ -377,6 +429,7 @@ function App() {
             threads: active.threads,
             sampleMs: settings.sampleMs,
             includeCpu: active.includeCpu,
+            gpuIndex: active.gpuIndex,
           },
         );
       } catch (e) {
@@ -579,111 +632,220 @@ function App() {
                 </span>
               </div>
               <div className="hardware-grid">
-                {[
-                  [
-                    "gpu",
-                    "gpu",
-                    "GRAPHICS PROCESSOR",
-                    gpu?.name ||
-                      (native ? "Detecting GPU…" : "NVIDIA GeForce RTX 4080"),
-                    gpu
-                      ? `${gpu.vram_gb} GB ${gpu.vram_type} · ${gpu.source}`
-                      : "16 GB GDDR6X · Ada Lovelace",
-                    "#49d6b0",
-                  ],
-                  [
-                    "cpu",
-                    "chip",
-                    "CENTRAL PROCESSOR",
-                    cpu?.name ||
-                      (native ? "Detecting CPU…" : "AMD Ryzen 9 7950X"),
-                    cpu
-                      ? `${cpu.logical_threads} logical threads · ${cpu.arch}`
-                      : "16 cores · 32 threads · Zen 4",
-                    "#8fa5f5",
-                  ],
-                ].map(([id, icon, label, name, detail, color]) => (
-                  <section className="hardware-card" key={id}>
-                    <div className="hardware-top">
-                      <div className={`device-icon ${id}`}>
-                        <Icon name={icon} size={25} />
-                      </div>
-                      <span className="device-status">
-                        {native
-                          ? id === "gpu"
-                            ? gpu?.source || "Connecting"
-                            : "Native"
-                          : "Sample device"}
-                      </span>
-                    </div>
-                    <div className="eyebrow">{label}</div>
-                    <h3>{name}</h3>
-                    <p>{detail}</p>
-                    <div className="device-stats">
-                      <div>
-                        <small>TEMPERATURE</small>
-                        <strong>
+                {(gpus.length
+                  ? gpus
+                  : [
+                      gpu || {
+                        index: 0,
+                        name: native
+                          ? "Detecting GPU…"
+                          : "NVIDIA GeForce RTX 4080",
+                        vram_gb: 16,
+                        vram_type: "GDDR6X · Ada Lovelace",
+                        source: native ? "Connecting" : "Sample device",
+                        supports_telemetry: false,
+                        power_limit_w: null,
+                      },
+                    ]
+                ).map((g) => {
+                  const snap =
+                    liveSensors?.gpus?.find((s) => s.index === g.index) || null;
+                  const isRunningThis =
+                    run?.target === "gpu" && run?.gpuIndex === g.index;
+                  const tempVal = isRunningThis
+                    ? latest?.gpu_temp
+                    : snap?.gpu_temp;
+                  const powerVal = isRunningThis
+                    ? latest?.power_draw
+                    : snap?.power_draw;
+                  const utilVal = isRunningThis
+                    ? latest?.gpu_util
+                    : snap?.gpu_util;
+                  const memUtilVal = isRunningThis
+                    ? latest?.mem_util
+                    : snap?.mem_util;
+                  return (
+                    <section className="hardware-card" key={`gpu-${g.index}`}>
+                      <div className="hardware-top">
+                        <div className="device-icon gpu">
+                          <Icon name="gpu" size={25} />
+                        </div>
+                        <span className="device-status">
                           {native
-                            ? id === "gpu" && run?.target === "gpu"
-                              ? temperature(latest?.gpu_temp)
-                              : "—"
-                            : id === "gpu"
-                              ? temperature(42)
-                              : temperature(38)}
-                          <span className="sub-stat">
-                            {!native ? "Sample" : "On test"}
-                          </span>
-                        </strong>
+                            ? g.source || "Connecting"
+                            : "Sample device"}
+                        </span>
                       </div>
-                      <div>
-                        <small>
-                          {id === "gpu" ? "POWER DRAW" : "LOGICAL THREADS"}
-                        </small>
-                        <strong>
-                          {id === "gpu"
-                            ? native
-                              ? run?.target === "gpu" &&
-                                Number.isFinite(latest?.power_draw)
-                                ? `${Math.round(latest.power_draw)} W`
+                      <div className="eyebrow">
+                        GRAPHICS PROCESSOR #{g.index}
+                      </div>
+                      <h3>{g.name}</h3>
+                      <p>
+                        {g.vram_gb > 0
+                          ? `${g.vram_gb} GB ${g.vram_type}`
+                          : g.vram_type}
+                        {g.power_limit_w ? ` · ${g.power_limit_w} W limit` : ""}
+                        {Number.isFinite(utilVal)
+                          ? ` · ${Math.round(utilVal)}% GPU / ${Math.round(memUtilVal ?? 0)}% MEM`
+                          : ""}
+                      </p>
+                      <div className="device-stats">
+                        <div>
+                          <small>TEMPERATURE</small>
+                          <strong>
+                            {native
+                              ? temperature(tempVal)
+                              : temperature(42)}
+                            <span className="sub-stat">
+                              {!native
+                                ? "Sample"
+                                : g.supports_telemetry
+                                  ? isRunningThis
+                                    ? "Load"
+                                    : "Live"
+                                  : "No sensor"}
+                            </span>
+                          </strong>
+                        </div>
+                        <div>
+                          <small>POWER DRAW</small>
+                          <strong>
+                            {native
+                              ? Number.isFinite(powerVal)
+                                ? `${Math.round(powerVal)} W`
                                 : "—"
-                              : "28 W"
-                            : cpu?.logical_threads || (native ? "—" : "32")}
-                          <span className="sub-stat">
-                            {id === "gpu" ? "Idle" : "Available"}
-                          </span>
-                        </strong>
+                              : "28 W"}
+                            <span className="sub-stat">
+                              {snap?.power_limit
+                                ? `/ ${Math.round(snap.power_limit)} W`
+                                : g.supports_telemetry
+                                  ? "Idle"
+                                  : "No sensor"}
+                            </span>
+                          </strong>
+                        </div>
                       </div>
+                      <Chart
+                        color="#49d6b0"
+                        values={
+                          isRunningThis
+                            ? samples.map((s) =>
+                                Number.isFinite(s.gpu_temp)
+                                  ? s.gpu_temp
+                                  : s.progress,
+                              )
+                            : null
+                        }
+                      />
+                      <div className="hardware-footer">
+                        <span>
+                          <i style={{ background: "#49d6b0" }} />{" "}
+                          {isRunningThis
+                            ? "Test running"
+                            : g.supports_telemetry
+                              ? "Ready for a workout"
+                              : "Detected via wgpu"}
+                        </span>
+                        <button
+                          onClick={() => {
+                            if (!runRef.current) setSelectedGpuIndex(g.index);
+                            chooseTarget("gpu");
+                            navigate("stress");
+                          }}
+                        >
+                          {g.supports_telemetry ? "Test GPU" : "Inspect GPU"}{" "}
+                          <Icon name="arrow" size={15} />
+                        </button>
+                      </div>
+                    </section>
+                  );
+                })}
+                <section className="hardware-card" key="cpu-card">
+                  <div className="hardware-top">
+                    <div className="device-icon cpu">
+                      <Icon name="chip" size={25} />
                     </div>
-                    <Chart
-                      color={color}
-                      values={
-                        run?.target === id
-                          ? samples.map((s) =>
-                              Number.isFinite(s.gpu_temp)
-                                ? s.gpu_temp
-                                : s.progress,
+                    <span className="device-status">
+                      {native ? "Native" : "Sample device"}
+                    </span>
+                  </div>
+                  <div className="eyebrow">CENTRAL PROCESSOR</div>
+                  <h3>
+                    {cpu?.name ||
+                      (native ? "Detecting CPU…" : "AMD Ryzen 9 7950X")}
+                  </h3>
+                  <p>
+                    {cpu
+                      ? `${cpu.logical_threads} logical threads · ${cpu.arch}`
+                      : "16 cores · 32 threads · Zen 4"}
+                    {liveCpu?.clock_mhz ? ` · ${Math.round(liveCpu.clock_mhz)} MHz` : ""}
+                  </p>
+                  <div className="device-stats">
+                    <div>
+                      <small>TEMPERATURE</small>
+                      <strong>
+                        {native
+                          ? temperature(
+                              run?.target === "cpu"
+                                ? (latest?.cpu_temp ?? liveCpu?.temp_c)
+                                : liveCpu?.temp_c,
                             )
-                          : null
-                      }
-                    />
-                    <div className="hardware-footer">
-                      <span>
-                        <i style={{ background: color }} />{" "}
-                        {run?.target === id
-                          ? "Test running"
-                          : "Ready for a workout"}
-                      </span>
-                      <button
-                        onClick={() => {
-                          chooseTarget(id);
-                          navigate("stress");
-                        }}
-                      >
-                        Test {id.toUpperCase()} <Icon name="arrow" size={15} />
-                      </button>
+                          : temperature(38)}
+                        <span className="sub-stat">
+                          {!native
+                            ? "Sample"
+                            : liveCpu?.temp_source &&
+                                liveCpu.temp_source !== "Unavailable"
+                              ? liveCpu.temp_source.split(" ")[0]
+                              : "No sensor"}
+                        </span>
+                      </strong>
                     </div>
-                  </section>
-                ))}
+                    <div>
+                      <small>CPU LOAD / THREADS</small>
+                      <strong>
+                        {native
+                          ? Number.isFinite(liveCpu?.utilization_pct)
+                            ? `${Math.round(liveCpu.utilization_pct)}%`
+                            : cpu?.logical_threads || "—"
+                          : "32"}
+                        <span className="sub-stat">
+                          {cpu?.logical_threads
+                            ? `${cpu.logical_threads}T`
+                            : "Available"}
+                        </span>
+                      </strong>
+                    </div>
+                  </div>
+                  <Chart
+                    color="#8fa5f5"
+                    values={
+                      run?.target === "cpu"
+                        ? samples.map((s) =>
+                            Number.isFinite(s.cpu_util)
+                              ? s.cpu_util
+                              : s.progress,
+                          )
+                        : null
+                    }
+                  />
+                  <div className="hardware-footer">
+                    <span>
+                      <i style={{ background: "#8fa5f5" }} />{" "}
+                      {run?.target === "cpu"
+                        ? "Test running"
+                        : "Ready for a workout"}
+                    </span>
+                    <button
+                      onClick={() => {
+                        chooseTarget("cpu");
+                        navigate("stress");
+                      }}
+                    >
+                      Test CPU <Icon name="arrow" size={15} />
+                    </button>
+                  </div>
+                </section>
               </div>
               <div className="tools-grid">
                 <section className="panel quick-tests">
@@ -854,6 +1016,34 @@ function App() {
                     </button>
                   ))}
                 </div>
+                {target === "gpu" && gpus.length > 1 && (
+                  <Field
+                    label="Target GPU"
+                    hint={
+                      gpuTelemetryAvailable
+                        ? activeGpu?.power_limit_w
+                          ? `Power limit: ${activeGpu.power_limit_w} W`
+                          : "Live NVML telemetry available"
+                        : "Selected GPU has no NVML telemetry"
+                    }
+                  >
+                    <select
+                      aria-label="Target GPU"
+                      value={selectedGpuIndex}
+                      disabled={!!run}
+                      onChange={(e) =>
+                        setSelectedGpuIndex(Number(e.target.value))
+                      }
+                    >
+                      {gpus.map((g) => (
+                        <option key={g.index} value={g.index}>
+                          #{g.index} {g.name}
+                          {g.supports_telemetry ? "" : " (no telemetry)"}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
                 <label className="input-label">Workload</label>
                 <div className="workloads">
                   {WORKLOADS[target].map((w) => (
@@ -961,7 +1151,7 @@ function App() {
                             ? "MAX combined load: no temperature auto-stop and full CPU load on all threads. Keep vents clear and watch cooling."
                             : "MAX GPU-only load: no temperature auto-stop. CPU stays unloaded so the GPU can hit 100%. Keep vents clear."
                           : `GPU auto-stops at ${temperature(run?.temperatureLimit ?? settings.temperatureLimit)}. Keep vents clear.`
-                      : `${run?.threads ?? threads} worker threads. CPU temperature is unavailable; monitor it externally.`}{" "}
+                      : `${run?.threads ?? threads} worker threads. CPU utilization & available thermal sensors are polled live.`}{" "}
                     You can stop at any time.
                   </span>
                 </div>
@@ -1006,23 +1196,63 @@ function App() {
                       </small>
                       <strong>
                         {target === "cpu" && !run?.demo
-                          ? "Unavailable"
-                          : temperature(latest?.gpu_temp)}
+                          ? temperature(latest?.cpu_temp ?? liveCpu?.temp_c)
+                          : temperature(latest?.gpu_temp ?? activeGpuSnap?.gpu_temp)}
                       </strong>
+                      {target === "cpu" && (latest?.cpu_temp_source || liveCpu?.temp_source) && (
+                        <small className="sub-meta">
+                          {(latest?.cpu_temp_source || liveCpu?.temp_source).startsWith("ACPI TZ")
+                            ? `${latest?.cpu_temp_source || liveCpu?.temp_source} (board sensor)`
+                            : latest?.cpu_temp_source || liveCpu?.temp_source}
+                        </small>
+                      )}
                     </div>
                     <div>
                       <small>
-                        {target === "gpu" ? "GPU LOAD / POWER" : "VERIFIED BATCHES"}
+                        {target === "gpu" ? "GPU LOAD / POWER" : "CPU LOAD / BATCHES"}
                       </small>
                       <strong>
                         {target === "gpu"
-                          ? Number.isFinite(latest?.gpu_util)
-                            ? `${Math.round(latest.gpu_util)}% · ${Math.round(latest?.power_draw ?? 0)} W`
+                          ? Number.isFinite(latest?.gpu_util ?? activeGpuSnap?.gpu_util)
+                            ? `${Math.round(latest?.gpu_util ?? activeGpuSnap?.gpu_util)}% · ${Math.round(latest?.power_draw ?? activeGpuSnap?.power_draw ?? 0)} W`
                             : Number.isFinite(latest?.power_draw)
                               ? `${Math.round(latest.power_draw)} W`
                               : "—"
-                          : latest?.cpu_ops?.toLocaleString() || "—"}
+                          : Number.isFinite(latest?.cpu_util ?? liveCpu?.utilization_pct)
+                            ? `${Math.round(latest?.cpu_util ?? liveCpu?.utilization_pct)}%`
+                            : latest?.cpu_ops?.toLocaleString() || "—"}
                       </strong>
+                      {target === "gpu" && Number.isFinite(latest?.mem_util ?? activeGpuSnap?.mem_util) && (
+                        <small className="sub-meta">
+                          MEM {Math.round(latest?.mem_util ?? activeGpuSnap?.mem_util)}% ·{" "}
+                          {Math.round(latest?.clock_mhz ?? activeGpuSnap?.clock_mhz ?? 0)} MHz
+                        </small>
+                      )}
+                      {target === "cpu" && latest?.cpu_ops != null && (
+                        <small className="sub-meta">
+                          {latest.cpu_ops.toLocaleString()} verified batches
+                        </small>
+                      )}
+                    </div>
+                    <div>
+                      <small>
+                        {target === "gpu" ? "CPU SENSOR" : "CPU CLOCK"}
+                      </small>
+                      <strong>
+                        {target === "gpu"
+                          ? Number.isFinite(latest?.cpu_util ?? liveCpu?.utilization_pct)
+                            ? `${Math.round(latest?.cpu_util ?? liveCpu?.utilization_pct)}%`
+                            : "—"
+                          : Number.isFinite(latest?.cpu_clock_mhz ?? liveCpu?.clock_mhz)
+                            ? `${Math.round(latest?.cpu_clock_mhz ?? liveCpu?.clock_mhz)} MHz`
+                            : "—"}
+                      </strong>
+                      {target === "gpu" && (latest?.cpu_temp ?? liveCpu?.temp_c) != null && (
+                        <small className="sub-meta">
+                          {temperature(latest?.cpu_temp ?? liveCpu?.temp_c)} (
+                          {(latest?.cpu_temp_source || liveCpu?.temp_source || "").split(" ")[0]})
+                        </small>
+                      )}
                     </div>
                     <div>
                       <small>PROGRESS</small>
@@ -1035,7 +1265,13 @@ function App() {
                   <Chart
                     large
                     values={samples.map((s) =>
-                      Number.isFinite(s.gpu_temp) ? s.gpu_temp : s.progress,
+                      target === "cpu"
+                        ? Number.isFinite(s.cpu_util)
+                          ? s.cpu_util
+                          : s.progress
+                        : Number.isFinite(s.gpu_temp)
+                          ? s.gpu_temp
+                          : s.progress,
                     )}
                   />
                   <div className="chart-caption">

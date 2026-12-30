@@ -413,7 +413,7 @@ h2 {
 }
 .hardware-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   gap: 19px;
 }
 .hardware-card {
@@ -922,8 +922,16 @@ footer .mint {
 .monitor-stats {
   display: flex;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 16px;
   margin-top: 35px;
+}
+.sub-meta {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: 0.2px;
 }
 .monitor-stats strong {
   font-size: 25px;

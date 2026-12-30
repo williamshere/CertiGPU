@@ -1,19 +1,15 @@
-<!-- coderabbit-ai-generated:v1 -->
-
 # CertiGPU
 
 Free hardware testing and configuration tools built with React, Vite, Tauri 2, Rust and wgpu. All tests, reports, local QR codes, settings and script exports are available without payment, subscriptions, accounts or cloud services.
 
 ## Tools
 
-- **GPU tests:** full compute and VRAM run, compute-only stress, or repeated VRAM integrity passes. Four address/XOR patterns are verified using a reusable shader/buffer pipeline across a dynamic window of up to 512 MiB (40% of reported free VRAM, in 32 MiB chunks; not a full-capacity VRAM test). GPU compute uses a mixed INT32 + FP32 FMA shader and runs **GPU-only by default** so the CPU stays unloaded and the GPU can reach ~100% utilization; enable **Also load CPU (combined test)** on the Stress tests page to run both together. <!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:ff7fbbfff82e4e03d527bc1348746dc3a3d5188dede4e2766a62cbc182ff51e1 -->
+- **GPU tests:** full compute and VRAM run, compute-only stress, or repeated VRAM integrity passes. Four address/XOR patterns are verified using a reusable shader/buffer pipeline across a dynamic window of up to 512 MiB (40% of reported free VRAM, in 32 MiB chunks; not a full-capacity VRAM test). GPU compute uses a mixed INT32 + FP32 FMA shader and runs **GPU-only by default** so the CPU stays unloaded and the GPU can reach ~100% utilization; enable **Also load CPU (combined test)** on the Stress tests page to run both together.
 
 NVIDIA NVML supplies live telemetry (temperature, GPU utilization %, power draw, clocks, fan %, free/used VRAM); wgpu selects the matching discrete NVIDIA GPU (preferring Vulkan/DX12 and rejecting CPU/software adapters). GPU stress tests require live NVIDIA temperature telemetry and stop before loading when it is unavailable. Native testing supports one NVIDIA GPU; multiple NVIDIA devices are unsupported.
 
-<!-- /coderabbit-ai-generated:v1 --> Missing compute contexts or sensors produce errors rather than certification.
-- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count (defaults to all logical threads when no saved preference exists, editable right on the Stress tests page), 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs at 100% additionally drop the temperature auto-stop. CPU workers run on dedicated OS threads so they do not starve Tokio or GPU dispatch. Memory use is bounded to 1 MiB per worker. CPU temperature is unavailable: monitor cooling externally. CPU reports describe verified workloads, not thermal health certification.
+Missing compute contexts or sensors produce errors rather than certification.
+- **CPU tests:** mixed, integer hash, floating-point arithmetic and memory verification workloads. Choose up to the machine's logical thread count (defaults to all logical threads when no saved preference exists, editable right on the Stress tests page), 10–100% duty cycle and 1–60 minutes. 100% intensity is uncapped: no duty-cycle idling, and GPU runs at 100% additionally drop the temperature auto-stop. CPU workers run on dedicated OS threads so they do not starve Tokio or GPU dispatch. Memory use is bounded to 1 MiB per worker. Live CPU utilization, clock speed, and best-effort temperature telemetry are polled asynchronously via `sensors.rs` (using LibreHardwareMonitor/OpenHardwareMonitor WMI when running, Windows ACPI thermal zones, or Linux hwmon/thermal), labeled explicitly by source. CPU reports describe verified workloads, not thermal health certification.
 - **Settings:** persistent duration, intensity, CPU workers, GPU temperature cutoff (60–92°C), telemetry interval, temperature units, appearance and local report saving. Defaults apply to new sessions.
 - **Reports:** keep up to 50 reports locally, inspect results and export JSON and local QR payloads for free. QR codes contain an ID and verdict, not a digital signature or online verification link. Stopped, demo, failed and limited-scope runs are labeled explicitly.
 - **Optimization:** customize and export Windows PowerShell power-plan scripts or Linux CPU governor scripts. Templates save previous state before writing and include restore commands. They never change voltage or clock offsets. Higher performance can increase heat and power use; gains depend on hardware and workloads. Linux requires cpufreq policy support and sudo; Windows power plans must exist on the target system.
@@ -60,6 +56,7 @@ Power-policy references: [Microsoft powercfg](https://learn.microsoft.com/en-us/
 - `src/hardware.js`: settings normalization, persistence and script templates
 - `src-tauri/src/main.rs`: commands, shared session lock and result orchestration
 - `src-tauri/src/cpu.rs`: cancellable CPU verification workloads
+- `src-tauri/src/sensors.rs`: non-blocking cross-platform CPU utilization, clock, and temperature sensors (LibreHardwareMonitor/OpenHardwareMonitor WMI, Windows ACPI TZ, or Linux hwmon/thermal)
 - `src-tauri/src/gpu.rs`: NVIDIA detection and telemetry
 - `src-tauri/src/stress.rs`: GPU compute and VRAM readback
 
@@ -75,5 +72,3 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - Approvers: [@williamshere](https://github.com/williamshere)
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
-<!-- /coderabbit-ai-generated:v1 -->

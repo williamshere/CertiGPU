@@ -58,10 +58,26 @@ test("unavailable or corrupt storage falls back without breaking startup", () =>
   assert.deepEqual(readSaved("settings", DEFAULT_SETTINGS), DEFAULT_SETTINGS);
   delete globalThis.localStorage;
 });
-test("generated Linux scripts parse for both profiles and preserve rollback before writes", () => {
+function findWorkingBash() {
+  const candidates = process.platform === "win32"
+    ? ["C:\\Program Files\\Git\\bin\\bash.exe", "bash"]
+    : ["bash"];
+  for (const bin of candidates) {
+    const probe = spawnSync(bin, ["-c", "exit 0"], { encoding: "utf8" });
+    if (probe.status === 0) return bin;
+  }
+  return null;
+}
+
+test("generated Linux scripts parse for both profiles and preserve rollback before writes", (t) => {
+  const bash = findWorkingBash();
+  if (!bash) {
+    t.skip("No working bash binary available in this environment");
+    return;
+  }
   for (const profile of ["performance", "balanced"]) {
     const script = optimizationScript("linux", profile);
-    const result = spawnSync("bash", ["-n"], {
+    const result = spawnSync(bash, ["-n"], {
       input: script,
       encoding: "utf8",
     });

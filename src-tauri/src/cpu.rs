@@ -74,7 +74,7 @@ pub fn run_worker(
                 }
                 "memory" => memory_check(
                     &mut memory,
-                    if iteration % 2 == 0 {
+                    if iteration.is_multiple_of(2) {
                         0xaaaaaaaaaaaaaaaa
                     } else {
                         0x5555555555555555
