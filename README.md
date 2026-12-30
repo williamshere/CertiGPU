@@ -63,12 +63,3 @@ Power-policy references: [Microsoft powercfg](https://learn.microsoft.com/en-us/
 ## License
 
 Copyright (c) 2026 Erik Williams. All rights reserved. Proprietary — see [LICENSE](LICENSE) for details.
-
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- Committers and reviewers: [@williamshere](https://github.com/williamshere)
-- Approvers: [@williamshere](https://github.com/williamshere)
-
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
